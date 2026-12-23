@@ -1,0 +1,440 @@
+(function () {
+  "use strict";
+
+  const CHANNELS = [10, 9, 11, 12, 13, 14, 15, 16];
+
+  const DEFAULT_FX = Object.freeze({
+    volume: 1.0,
+    attack: 0.005,
+    release: 0.14,
+    cutTail: false,
+    chorus: 0.0,
+    comp: 0.45,
+    eq: 0,
+    delay: 0.0,
+    delayTime: 0.28,
+    delayFeedback: 0.35,
+    echo: 0.0,
+    reverb: 0.0,
+    mute: false
+  });
+
+  function clamp(v, min, max, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  }
+
+  function midiToFreq(midi) {
+    return 440 * Math.pow(2, (Number(midi) - 69) / 12);
+  }
+
+  function createImpulseBuffer(ctx, seconds = 1.7, decay = 2.3) {
+    const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const impulse = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = impulse.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        const env = Math.pow(1 - i / len, decay);
+        data[i] = (Math.random() * 2 - 1) * env;
+      }
+    }
+    return impulse;
+  }
+
+  class StyleAudioEngine {
+    constructor(opts = {}) {
+      this.ctx = opts.ctx || null;
+      this.masterGain = null;
+      this.drumsGain = null;
+      this.acmpGain = null;
+      this.leadGain = null;
+
+      this.tempo = 120;
+      this.pitchBendSemitones = 0;
+      this.modulation = 0;
+      this.expression = 1;
+
+      this.pcmBank = opts.pcmBank || window.korgPcmBank || null;
+      this.wavRack = opts.wavRack || (
+        typeof window.MX1WavRack === "function" ? new window.MX1WavRack(this) : null
+      );
+
+      this.channelPrograms = { 10: 0, 9: 0, 11: 33, 12: 27, 13: 21, 14: 0, 15: 56, 16: 65 };
+      this.channelBanks = {};
+      this.channelFx = {};
+      this.mutedChannels = new Set();
+      this.soloChannels = new Set();
+      this.drumPadVolumes = new Map();
+
+      this._noiseBuffer = null;
+      this._reverbImpulse = null;
+      this.activeStyle = null;
+      this._masterRampedIn = false;
+      this._resumingPromise = null;
+      this._pcmAttached = false;
+      this._lastResumeAttemptMs = 0;
+
+      CHANNELS.forEach((ch) => {
+        this.channelFx[ch] = { ...DEFAULT_FX };
+      });
+    }
+
+    _rampMasterGain(target = 0.9, durationSec = 0.03) {
+      if (!this.ctx || !this.masterGain || this.ctx.state !== "running") return;
+      const now = this.ctx.currentTime;
+      const g = this.masterGain.gain;
+      try {
+        g.cancelScheduledValues(now);
+        const startVal = !this._masterRampedIn
+          ? 0.0001
+          : Math.max(0.0001, Number.isFinite(g.value) ? g.value : 0.0001);
+        g.setValueAtTime(startVal, now);
+        g.linearRampToValueAtTime(target, now + durationSec);
+        this._masterRampedIn = true;
+      } catch (_) {
+        g.value = target;
+        this._masterRampedIn = true;
+      }
+    }
+
+    ensureContext(resume = false) {
+      if (!this.ctx) {
+        if (!resume) return null;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return null;
+        this.ctx = window.__mx1AudioCtx || (window.__mx1AudioCtx = new AudioCtx());
+      }
+
+      if (!this.masterGain) {
+        const now = this.ctx.currentTime;
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.setValueAtTime(0.0001, now);
+
+        this.drumsGain = this.ctx.createGain();
+        this.acmpGain = this.ctx.createGain();
+        this.leadGain = this.ctx.createGain();
+
+        this.drumsGain.connect(this.masterGain);
+        this.acmpGain.connect(this.masterGain);
+        this.leadGain.connect(this.masterGain);
+        this.masterGain.connect(this.ctx.destination);
+      }
+
+      if (resume && this.ctx.state === "suspended") {
+        const nowMs = Date.now();
+        if (!this._resumingPromise && nowMs - this._lastResumeAttemptMs > 1500) {
+          this._lastResumeAttemptMs = nowMs;
+          this._resumingPromise = this.ctx.resume()
+            .then(() => {
+              this._rampMasterGain(0.9, 0.03);
+              if (this.ctx?.state === "running" && !this._pcmAttached) {
+                this._pcmAttached = true;
+                this.pcmBank?.attachAudio?.(this.ctx, this.masterGain);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              this._resumingPromise = null;
+            });
+        }
+      } else if (this.ctx.state === "running") {
+        if (!this._masterRampedIn) {
+          this._rampMasterGain(0.9, 0.03);
+        }
+        if (!this._pcmAttached) {
+          this._pcmAttached = true;
+          this.pcmBank?.attachAudio?.(this.ctx, this.masterGain);
+        }
+      }
+
+      return this.ctx;
+    }
+
+    _resolveBusDest(busName = "lead", ctx = this.ctx) {
+      this.ensureContext(false);
+      if (!ctx) return null;
+      if (busName === "drums") return this.drumsGain || ctx.destination;
+      if (busName === "accompaniment") return this.acmpGain || ctx.destination;
+      return this.leadGain || ctx.destination;
+    }
+
+    _getReverbImpulse(ctx) {
+      if (!this._reverbImpulse || this._reverbImpulse.sampleRate !== ctx.sampleRate) {
+        this._reverbImpulse = createImpulseBuffer(ctx, 1.7, 2.3);
+      }
+      return this._reverbImpulse;
+    }
+
+    setTempo(bpm) {
+      this.tempo = clamp(bpm, 40, 280, 120);
+    }
+
+    setPitchBend(semitones) {
+      this.pitchBendSemitones = clamp(semitones, -24, 24, 0);
+      this.pcmBank?.setPitchBend?.(this.pitchBendSemitones);
+    }
+
+    setModulation(amount) {
+      this.modulation = clamp(amount, 0, 1, 0);
+      this.pcmBank?.setModulation?.(this.modulation);
+    }
+
+    setDrumPadVolume(note, vol) {
+      const n = Number(note);
+      const v = clamp(vol, 0, 1.5, 1);
+      this.drumPadVolumes.set(n, v);
+      this.pcmBank?.setDrumPadVolume?.(n, v);
+    }
+
+    getDrumPadVolume(note) {
+      const v = this.drumPadVolumes.get(Number(note));
+      return Number.isFinite(v) ? v : 1;
+    }
+
+    setChannelFx(ch, patch = {}) {
+      const c = Number(ch);
+      const cur = this.channelFx[c] || { ...DEFAULT_FX };
+      this.channelFx[c] = { ...cur, ...patch };
+      if (patch.mute === true) this.mutedChannels.add(c);
+      if (patch.mute === false) this.mutedChannels.delete(c);
+    }
+
+    setChannelProgram(ch, prog, bank = 0) {
+      const c = Number(ch);
+      this.channelPrograms[c] = Number(prog) || 0;
+      this.channelBanks[c] = Number(bank) || 0;
+    }
+
+    setSoloChannels(channels = []) {
+      this.soloChannels = new Set((Array.isArray(channels) ? channels : []).map(Number));
+    }
+
+    isChannelAudible(ch) {
+      const c = Number(ch);
+      if (this.mutedChannels.has(c)) return false;
+      return this.soloChannels.size > 0 ? this.soloChannels.has(c) : true;
+    }
+
+    resetRuntimeState(opts = {}) {
+      const preserveWavRack = opts.preserveWavRack === true;
+      this.drumPadVolumes.clear();
+      this.mutedChannels.clear();
+      this.soloChannels.clear();
+      this.channelBanks = {};
+      this.channelPrograms = { 10: 0, 9: 0, 11: 33, 12: 27, 13: 21, 14: 0, 15: 56, 16: 65 };
+      CHANNELS.forEach((ch) => {
+        this.channelFx[ch] = { ...DEFAULT_FX };
+      });
+      if (!preserveWavRack) {
+        this.wavRack?.clearAll?.().catch(() => {});
+      }
+      this.pcmBank?.reset?.();
+      this.pcmBank?.syncFromAudioEngine?.(this);
+    }
+
+    _getNoiseBuffer(ctx) {
+      if (this._noiseBuffer && this._noiseBuffer.sampleRate === ctx.sampleRate) {
+        return this._noiseBuffer;
+      }
+      const buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      this._noiseBuffer = buf;
+      return buf;
+    }
+
+    _routeTimeEffects(ctx, sourceNode, destNode, fx, now) {
+      const delayMix = clamp(fx.delay, 0, 1, 0);
+      const echoMix = clamp(fx.echo, 0, 1, 0);
+      const reverbMix = clamp(fx.reverb, 0, 1, 0);
+
+      if (delayMix > 0.01) {
+        const dNode = ctx.createDelay(1.2);
+        dNode.delayTime.setValueAtTime(clamp(fx.delayTime, 0.05, 0.9, 0.28), now);
+        const fb = ctx.createGain();
+        fb.gain.setValueAtTime(clamp(fx.delayFeedback, 0, 0.85, 0.35), now);
+        const dMix = ctx.createGain();
+        dMix.gain.setValueAtTime(delayMix * 0.65, now);
+
+        sourceNode.connect(dNode);
+        dNode.connect(fb);
+        fb.connect(dNode);
+        dNode.connect(dMix);
+        dMix.connect(destNode);
+      }
+
+      if (echoMix > 0.01) {
+        [0.16, 0.32, 0.48].forEach((t, idx) => {
+          const eDelay = ctx.createDelay(1.0);
+          eDelay.delayTime.setValueAtTime(t, now);
+          const eGain = ctx.createGain();
+          eGain.gain.setValueAtTime(echoMix * Math.pow(0.55, idx + 1), now);
+          sourceNode.connect(eDelay);
+          eDelay.connect(eGain);
+          eGain.connect(destNode);
+        });
+      }
+
+      if (reverbMix > 0.01) {
+        const conv = ctx.createConvolver();
+        conv.buffer = this._getReverbImpulse(ctx);
+        const rMix = ctx.createGain();
+        rMix.gain.setValueAtTime(reverbMix * 0.6, now);
+        sourceNode.connect(conv);
+        conv.connect(rMix);
+        rMix.connect(destNode);
+      }
+    }
+
+    async loadStylePackage(styleJson) {
+      if (!styleJson || typeof styleJson !== "object") return false;
+
+      let normalized = styleJson;
+      if (typeof window.validateAndMigrateStyle === "function") {
+        const res = window.validateAndMigrateStyle(styleJson);
+        if (!res.ok || !res.style) return false;
+        normalized = res.style;
+      }
+
+      this.resetRuntimeState({ preserveWavRack: true });
+
+      const meta = normalized.meta || normalized;
+      const mixer = normalized.mixer || normalized;
+
+      this.activeStyle = normalized;
+      this.setTempo(meta.tempo ?? 120);
+
+      if (mixer.channelPrograms) {
+        Object.entries(mixer.channelPrograms).forEach(([ch, prog]) => {
+          this.setChannelProgram(ch, prog, mixer.channelBanks?.[ch] ?? 0);
+        });
+      }
+      if (mixer.channelFx) {
+        Object.entries(mixer.channelFx).forEach(([ch, fx]) => this.setChannelFx(ch, fx));
+      }
+      if (mixer.drumNoteVolumes) {
+        Object.entries(mixer.drumNoteVolumes).forEach(([note, vol]) => this.setDrumPadVolume(note, vol));
+      }
+
+      this.mutedChannels = new Set((mixer.mutedChannels || []).map(Number));
+      this.soloChannels = new Set((mixer.soloChannels || []).map(Number));
+
+      this.pcmBank?.syncFromAudioEngine?.(this);
+      return true;
+    }
+
+    playDrum(note, velocity = 100) {
+      const ctx = this.ensureContext(true);
+      if (!ctx || !this.isChannelAudible(10)) return false;
+
+      const padVol = this.getDrumPadVolume(note);
+      const fx = this.channelFx[10] || DEFAULT_FX;
+      const vel = clamp(((Number(velocity) || 100) / 127) * padVol * fx.volume * this.expression, 0.02, 1.5, 0.8);
+
+      if (this.wavRack?.play({
+        channel: 10,
+        note,
+        velocity: Math.round(vel * 127),
+        bus: "drums"
+      })) {
+        return true;
+      }
+
+      if (this.pcmBank?.playDrum) {
+        this.pcmBank.syncFromAudioEngine?.(this);
+        return this.pcmBank.playDrum(note, Math.round(vel * 127), true);
+      }
+
+      const now = ctx.currentTime;
+      const noise = ctx.createBufferSource();
+      noise.buffer = this._getNoiseBuffer(ctx);
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.setValueAtTime(note === 38 || note === 40 ? 1100 : 7500, now);
+
+      const g = ctx.createGain();
+      const atk = clamp(fx.attack, 0, 0.08, 0.003);
+      const rel = fx.cutTail ? 0.04 : clamp(fx.release, 0.04, 0.8, 0.14);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.35 * vel, now + atk);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + atk + rel);
+
+      const dest = this._resolveBusDest("drums", ctx);
+      if (!dest) return false;
+      noise.connect(hp);
+      hp.connect(g);
+      g.connect(dest);
+      this._routeTimeEffects(ctx, g, dest, fx, now);
+
+      noise.start(now);
+      noise.stop(now + atk + rel + 0.02);
+      return true;
+    }
+
+    triggerChannelNote({ channel, note, velocity = 100, durSec = 0.35, prog, bus = "lead", preScaledVel = false }) {
+      const ch = Number(channel);
+      if (!this.isChannelAudible(ch)) return false;
+
+      if (ch === 10 || ch === 9) {
+        return this.playDrum(note, velocity);
+      }
+
+      const fx = this.channelFx[ch] || DEFAULT_FX;
+      const velNorm = preScaledVel
+        ? clamp(velocity / 127, 0.02, 1.5, 0.75)
+        : clamp(((Number(velocity) || 100) / 127) * fx.volume * this.expression, 0.02, 1.5, 0.75);
+
+      const atk = clamp(fx.attack, 0, 0.4, 0.005);
+      const rel = fx.cutTail ? 0.04 : clamp(fx.release, 0.02, 1.5, 0.14);
+      const totalDur = Math.max(0.08, Number(durSec) + rel);
+
+      if (this.wavRack?.play({
+        channel: ch,
+        note,
+        velocity: Math.round(velNorm * 127),
+        durSec: totalDur,
+        rootNote: 60,
+        bus,
+        pitchBend: this.pitchBendSemitones
+      })) {
+        return true;
+      }
+
+      const program = prog ?? this.channelPrograms[ch] ?? 0;
+      if (this.pcmBank?.playNote) {
+        this.pcmBank.syncFromAudioEngine?.(this);
+        return this.pcmBank.playNote(program, note, totalDur, Math.round(velNorm * 127), {
+          pitchBend: this.pitchBendSemitones,
+          modulation: this.modulation
+        });
+      }
+
+      const ctx = this.ensureContext(true);
+      if (!ctx) return false;
+
+      const now = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(midiToFreq(note) * Math.pow(2, this.pitchBendSemitones / 12), now);
+
+      const sustainEnd = Math.max(atk + 0.01, totalDur - rel);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(0.25 * velNorm, now + atk);
+      g.gain.setValueAtTime(0.25 * velNorm, now + sustainEnd);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + totalDur);
+
+      const dest = this._resolveBusDest(bus, ctx);
+      if (!dest) return false;
+      osc.connect(g);
+      g.connect(dest);
+      this._routeTimeEffects(ctx, g, dest, fx, now);
+
+      osc.start(now);
+      osc.stop(now + totalDur + 0.03);
+      return true;
+    }
+  }
+
+  window.StyleAudioEngine = StyleAudioEngine;
+})();
