@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#181c24" />
+  <title>MX1 Style Creator</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/jpeg" href="./icon-192.png.jpeg" />
+  <link rel="apple-touch-icon" href="./icon-192.png.jpeg" />
+  <link rel="stylesheet" href="style-creator.css?v=11" />
+</head>
+<body class="sc-modal-open">
+  <div id="styleCreatorOverlay" class="sc-fullscreen-overlay open">
+    <div class="sc-window" style="padding:16px;gap:8px;">
+      <strong>Cargando MX1 Style Creator…</strong>
+      <div id="scBootLog" style="font-size:12px;color:#93c5fd;">Inicializando módulos…</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const logEl = () => document.getElementById("scBootLog");
+      let fatalShown = false;
+
+      function escapeHtml(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function showFatal(title, details) {
+        const overlay = document.getElementById("styleCreatorOverlay");
+        if (!overlay) return;
+        fatalShown = true;
+        overlay.hidden = false;
+        overlay.classList.add("open");
+        overlay.innerHTML = `
+          <div class="sc-window" style="padding:16px;gap:10px;">
+            <strong>${escapeHtml(title)}</strong>
+            <pre style="white-space:pre-wrap;color:#fca5a5;margin:0;font-size:12px;overflow:auto;">${escapeHtml(details)}</pre>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="sc-btn is-primary" onclick="location.reload()">Reintentar</button>
+            </div>
+          </div>
+        `;
+      }
+
+      // Puente global para que el botón "Cubase Edit" del header abra el editor/menú
+      // sin depender de que el botón flotante externo siga visible.
+      function findExternalCubaseLauncher() {
+        const candidates = Array.from(document.querySelectorAll("button, [role='button'], a"));
+        return candidates.find((el) => {
+          if (el.closest("#styleCreatorOverlay")) return false;
+          const txt = (el.textContent || "").trim().toLowerCase();
+          const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+          return txt === "cubase edit" || aria === "cubase edit";
+        }) || null;
+      }
+
+      function hideFloatingCubaseButton() {
+        const btn = findExternalCubaseLauncher();
+        if (!btn) return;
+        const container = btn.closest("[data-cubase-launcher], .mx1-cubase-launch, .cubase-launch-fab") || btn;
+        container.style.display = "none";
+        container.dataset.scHidden = "1";
+      }
+
+      window.__mx1OpenCubaseEdit = function () {
+        if (typeof window.openCubaseEdit === "function") return window.openCubaseEdit();
+        if (typeof window.toggleCubaseEdit === "function") return window.toggleCubaseEdit();
+        if (window.MX1CubaseEditor?.open) return window.MX1CubaseEditor.open();
+        if (window.mx1CubaseEditor?.open) return window.mx1CubaseEditor.open();
+        if (window.MX1CubaseLaunch?.open) return window.MX1CubaseLaunch.open();
+        const btn = findExternalCubaseLauncher();
+        if (btn) {
+          btn.click();
+          return true;
+        }
+        return false;
+      };
+
+      const observer = new MutationObserver(() => {
+        hideFloatingCubaseButton();
+      });
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      window.addEventListener("DOMContentLoaded", hideFloatingCubaseButton);
+      window.addEventListener("load", () => {
+        hideFloatingCubaseButton();
+        setTimeout(() => observer.disconnect(), 10000);
+      });
+
+      window.__mx1ShowFatal = function (err) {
+        const detail = err?.stack || err?.message || String(err || "Error fatal");
+        showFatal("Error al montar MX1 Style Creator", detail);
+      };
+
+      window.addEventListener("error", (e) => {
+        const target = e.target;
+        if (target && (target.tagName === "SCRIPT" || target.tagName === "LINK")) {
+          const rel = (target.getAttribute("rel") || "").toLowerCase();
+          if (rel === "manifest" || rel === "icon" || rel === "apple-touch-icon") return;
+          const src = target.src || target.href || "recurso";
+          showFatal("Error al cargar recurso", `No se pudo cargar: ${src}`);
+          return;
+        }
+        const detail = e.error?.stack || e.message || "Error de ejecución desconocido";
+        if (!fatalShown) showFatal("Error al cargar MX1 Style Creator", detail);
+      }, true);
+
+      window.addEventListener("unhandledrejection", (e) => {
+        const reason = e.reason;
+        const detail = reason?.stack || reason?.message || String(reason || "Promise rechazada");
+        if (!fatalShown) showFatal("Error asíncrono en MX1 Style Creator", detail);
+      });
+
+      window.__scSetBootStep = function (text) {
+        if (!fatalShown && logEl()) logEl().textContent = text;
+      };
+
+      window.__scSetBootStep("Cargando scripts del motor…");
+    })();
+  </script>
+
+  <script src="style-validator.js?v=11" onload="__scSetBootStep('Cargado style-validator.js')"></script>
+  <script src="sty-engine.js?v=11" onload="__scSetBootStep('Cargado sty-engine.js')"></script>
+  <script src="wav-rack.js?v=11" onload="__scSetBootStep('Cargado wav-rack.js')"></script>
+  <script src="sf2-rack.js?v=11" onload="__scSetBootStep('Cargado sf2-rack.js')"></script>
+  <script src="style-audio-engine.js?v=11" onload="__scSetBootStep('Cargado style-audio-engine.js')"></script>
+  <script src="mx1-expansion-loader.js?v=11" onload="__scSetBootStep('Cargado mx1-expansion-loader.js')"></script>
+  <script src="mx1-sampling-pad-sx.js?v=11" onload="__scSetBootStep('Cargado mx1-sampling-pad-sx.js')"></script>
+  <script src="style-creator.js?v=11" onload="__scSetBootStep('Cargado style-creator.js')"></script>
+  <script src="app.js?v=11" onload="__scSetBootStep('Iniciando app.js')"></script>
+
+  <script src="mx1-studio-overlay.js?v=11" onload="__scSetBootStep('Cargado mx1-studio-overlay.js')"></script>
+  <script src="mx1-cubase-editor.js?v=11" onload="__scSetBootStep('Cargado mx1-cubase-editor.js')"></script>
+  <script src="mx1-cubase-launch.js?v=11" onload="__scSetBootStep('Cargado mx1-cubase-launch.js')"></script>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker
+          .register("./sw.js", { scope: "./" })
+          .then(() => window.__scSetBootStep?.("Service Worker listo"))
+          .catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
